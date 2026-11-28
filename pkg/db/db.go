@@ -31,9 +31,18 @@ type RDB struct {
 	DB *sql.DB
 }
 
+type lockTimeoutRetryCheckKey struct{}
+
+// WithLockTimeoutRetryCheck sets a check that RDB.ExecContext runs before
+// retrying a lock timeout. A false result returns the original server error.
+func WithLockTimeoutRetryCheck(ctx context.Context, check func(context.Context) (bool, error)) context.Context {
+	return context.WithValue(ctx, lockTimeoutRetryCheckKey{}, check)
+}
+
 // ExecContext wraps sql.DB.ExecContext, retrying queries on lock_timeout errors.
 func (db *RDB) ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
 	b := backoff.New(maxBackoffDuration, backoffInterval)
+	retryCheck, _ := ctx.Value(lockTimeoutRetryCheckKey{}).(func(context.Context) (bool, error))
 
 	for {
 		res, err := db.DB.ExecContext(ctx, query, args...)
@@ -43,6 +52,15 @@ func (db *RDB) ExecContext(ctx context.Context, query string, args ...interface{
 
 		pqErr := &pq.Error{}
 		if errors.As(err, &pqErr) && pqErr.Code == lockNotAvailableErrorCode {
+			if retryCheck != nil {
+				retry, checkErr := retryCheck(ctx)
+				if checkErr != nil {
+					return nil, errors.Join(err, checkErr)
+				}
+				if !retry {
+					return nil, err
+				}
+			}
 			if err := sleepCtx(ctx, b.Duration()); err != nil {
 				return nil, err
 			}
