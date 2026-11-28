@@ -193,6 +193,41 @@ func TestDropColumnWithDownSQL(t *testing.T) {
 				ColumnMustNotExist(t, db, schema, "users", "array")
 			},
 		},
+		{
+			name: "can drop a column from a partitioned table",
+			migrations: []migrations.Migration{
+				{
+					Name: "01_create_table",
+					Operations: migrations.Operations{
+						&migrations.OpRawSQL{
+							Up: `CREATE TABLE events (id int, at date NOT NULL, note text) PARTITION BY RANGE (at);
+								CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')`,
+						},
+					},
+				},
+				{
+					Name: "02_drop_column",
+					Operations: migrations.Operations{
+						&migrations.OpDropColumn{
+							Table:  "events",
+							Column: "note",
+						},
+					},
+				},
+			},
+			afterStart: func(t *testing.T, db *sql.DB, schema string) {
+				// The partition does not get a view of its own in the new version schema.
+				ViewMustNotExist(t, db, schema, "02_drop_column", "events_2026")
+			},
+			afterRollback: func(t *testing.T, db *sql.DB, schema string) {
+				ColumnMustExist(t, db, schema, "events", "note")
+			},
+			afterComplete: func(t *testing.T, db *sql.DB, schema string) {
+				// The column has been deleted from the parent table and its partition.
+				ColumnMustNotExist(t, db, schema, "events", "note")
+				ColumnMustNotExist(t, db, schema, "events_2026", "note")
+			},
+		},
 	})
 }
 

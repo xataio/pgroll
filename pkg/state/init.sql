@@ -486,6 +486,7 @@ BEGIN
             WHERE
                 ns.nspname = schemaname
                 AND t.relkind IN ('r', 'p') -- tables only (ignores views, materialized views & foreign tables)
+                AND NOT t.relispartition -- partitions are reached through their parent
 ))
     INTO
         tables;
