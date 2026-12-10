@@ -5,6 +5,7 @@ package state
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/lib/pq"
 
+	"github.com/xataio/pgroll/internal/sessionconn"
 	"github.com/xataio/pgroll/pkg/migrations"
 	"github.com/xataio/pgroll/pkg/schema"
 )
@@ -26,11 +28,82 @@ const applicationName = "pgroll-state"
 
 type State struct {
 	pgConn        *sql.DB
+	connector     driver.Connector
 	pgrollVersion string
 	schema        string
 }
 
 func New(ctx context.Context, pgURL, stateSchema string, opts ...StateOpt) (*State, error) {
+	st := &State{
+		pgrollVersion: "development",
+		schema:        stateSchema,
+	}
+
+	// Apply options before dialing so WithConnector takes effect before connecting.
+	for _, opt := range opts {
+		opt(st)
+	}
+
+	conn, err := openConn(ctx, pgURL, stateSchema, st.connector)
+	if err != nil {
+		return nil, err
+	}
+	st.pgConn = conn
+
+	// Check version compatibility between the pgroll version and the version of
+	// the pgroll state schema.
+	compat, err := st.VersionCompatibility(ctx)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	// If the state schema is newer than the pgroll version, return an error
+	if compat == VersionCompatVersionSchemaNewer {
+		schemaVersion := "unknown"
+		if v, err := st.SchemaVersion(ctx); err == nil {
+			schemaVersion = v
+		}
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: binary: %s vs schema: %s", ErrNewPgrollSchema, st.pgrollVersion, schemaVersion)
+	}
+
+	// if the state schema is older than the pgroll version, re-initialize the
+	// state schema
+	if compat == VersionCompatVersionSchemaOlder {
+		if err := st.Init(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
+
+	return st, nil
+}
+
+func openConn(ctx context.Context, pgURL, stateSchema string, connector driver.Connector) (*sql.DB, error) {
+	if connector != nil {
+		conn := sql.OpenDB(sessionconn.New(
+			connector,
+			sessionconn.Statement{
+				Description: "set search_path",
+				SQL:         fmt.Sprintf("SET search_path TO %s", pq.QuoteIdentifier(stateSchema)),
+			},
+			sessionconn.Statement{
+				Description: "set application_name",
+				SQL:         fmt.Sprintf("SET application_name TO %s", pq.QuoteLiteral(applicationName)),
+			},
+			sessionconn.Statement{
+				Description: "set pgroll.no_inferred_migrations to true",
+				SQL:         "SET pgroll.no_inferred_migrations TO 'TRUE'",
+			},
+		))
+		if err := conn.PingContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+
 	dsn, err := pq.ParseURL(pgURL)
 	if err != nil {
 		dsn = pgURL
@@ -44,50 +117,17 @@ func New(ctx context.Context, pgURL, stateSchema string, opts ...StateOpt) (*Sta
 	}
 
 	if err := conn.PingContext(ctx); err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 
 	_, err = conn.ExecContext(ctx, "SET pgroll.no_inferred_migrations TO 'TRUE'")
 	if err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("unable to set pgroll.no_inferred_migrations to true: %w", err)
 	}
 
-	st := &State{
-		pgConn:        conn,
-		pgrollVersion: "development",
-		schema:        stateSchema,
-	}
-
-	// Apply options to the State instance
-	for _, opt := range opts {
-		opt(st)
-	}
-
-	// Check version compatibility between the pgroll version and the version of
-	// the pgroll state schema.
-	compat, err := st.VersionCompatibility(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	// If the state schema is newer than the pgroll version, return an error
-	if compat == VersionCompatVersionSchemaNewer {
-		schemaVersion := "unknown"
-		if v, err := st.SchemaVersion(ctx); err == nil {
-			schemaVersion = v
-		}
-		return nil, fmt.Errorf("%w: binary: %s vs schema: %s", ErrNewPgrollSchema, st.pgrollVersion, schemaVersion)
-	}
-
-	// if the state schema is older than the pgroll version, re-initialize the
-	// state schema
-	if compat == VersionCompatVersionSchemaOlder {
-		if err := st.Init(ctx); err != nil {
-			return nil, err
-		}
-	}
-
-	return st, nil
+	return conn, nil
 }
 
 // Init initializes the required pg_roll schema to store the state

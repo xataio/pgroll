@@ -5,12 +5,14 @@ package state_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -1452,6 +1454,76 @@ func TestSchemaAfterMigration(t *testing.T) {
 			require.Len(t, sc.Tables, 1)
 			require.Equal(t, expectedTable, sc.Tables["items"])
 		})
+	})
+}
+
+type spyStateConnector struct {
+	inner  driver.Connector
+	mu     sync.Mutex
+	calls  int
+	closed bool
+}
+
+func (s *spyStateConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
+	return s.inner.Connect(ctx)
+}
+
+func (s *spyStateConnector) Driver() driver.Driver {
+	return s.inner.Driver()
+}
+
+func (s *spyStateConnector) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	return nil
+}
+
+func TestWithConnector(t *testing.T) {
+	t.Parallel()
+
+	testutils.WithConnectionToContainer(t, func(adminDB *sql.DB, connStr string) {
+		ctx := context.Background()
+
+		inner, err := pq.NewConnector(connStr)
+		require.NoError(t, err)
+		spy := &spyStateConnector{inner: inner}
+
+		st, err := state.New(ctx, "", "pgroll", state.WithConnector(spy))
+		require.NoError(t, err)
+		require.NoError(t, st.Init(ctx))
+
+		c1, err := st.PgConn().Conn(ctx)
+		require.NoError(t, err)
+		c2, err := st.PgConn().Conn(ctx)
+		require.NoError(t, err)
+
+		for _, c := range []*sql.Conn{c1, c2} {
+			var searchPath, appName, noInferred string
+			require.NoError(t, c.QueryRowContext(ctx, "SHOW search_path").Scan(&searchPath))
+			require.NoError(t, c.QueryRowContext(ctx, "SHOW application_name").Scan(&appName))
+			require.NoError(t, c.QueryRowContext(ctx, "SHOW pgroll.no_inferred_migrations").Scan(&noInferred))
+
+			require.Equal(t, "pgroll", searchPath)
+			require.Equal(t, "pgroll-state", appName)
+			require.Equal(t, "TRUE", noInferred)
+		}
+		require.NoError(t, c1.Close())
+		require.NoError(t, c2.Close())
+
+		_, err = adminDB.ExecContext(ctx, "CREATE TABLE public.state_connector_test (id int)")
+		require.NoError(t, err)
+
+		sc, err := st.ReadSchema(ctx, "public")
+		require.NoError(t, err)
+		require.Contains(t, sc.Tables, "state_connector_test")
+
+		require.NoError(t, st.Close())
+		require.False(t, spy.closed, "State.Close must not close caller-owned connector")
+		require.GreaterOrEqual(t, spy.calls, 2)
 	})
 }
 

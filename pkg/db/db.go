@@ -31,6 +31,20 @@ type RDB struct {
 	DB *sql.DB
 }
 
+type sqlStater interface {
+	SQLState() string
+}
+
+func isLockNotAvailable(err error) bool {
+	pqErr := &pq.Error{}
+	if errors.As(err, &pqErr) && pqErr.Code == lockNotAvailableErrorCode {
+		return true
+	}
+
+	var stater sqlStater
+	return errors.As(err, &stater) && stater.SQLState() == string(lockNotAvailableErrorCode)
+}
+
 // ExecContext wraps sql.DB.ExecContext, retrying queries on lock_timeout errors.
 func (db *RDB) ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
 	b := backoff.New(maxBackoffDuration, backoffInterval)
@@ -41,8 +55,7 @@ func (db *RDB) ExecContext(ctx context.Context, query string, args ...interface{
 			return res, nil
 		}
 
-		pqErr := &pq.Error{}
-		if errors.As(err, &pqErr) && pqErr.Code == lockNotAvailableErrorCode {
+		if isLockNotAvailable(err) {
 			if err := sleepCtx(ctx, b.Duration()); err != nil {
 				return nil, err
 			}
@@ -63,8 +76,7 @@ func (db *RDB) QueryContext(ctx context.Context, query string, args ...interface
 			return rows, nil
 		}
 
-		pqErr := &pq.Error{}
-		if errors.As(err, &pqErr) && pqErr.Code == lockNotAvailableErrorCode {
+		if isLockNotAvailable(err) {
 			if err := sleepCtx(ctx, b.Duration()); err != nil {
 				return nil, err
 			}
@@ -94,8 +106,7 @@ func (db *RDB) WithRetryableTransaction(ctx context.Context, f func(context.Cont
 			return errRollback
 		}
 
-		pqErr := &pq.Error{}
-		if errors.As(err, &pqErr) && pqErr.Code == lockNotAvailableErrorCode {
+		if isLockNotAvailable(err) {
 			if err := sleepCtx(ctx, b.Duration()); err != nil {
 				return err
 			}
