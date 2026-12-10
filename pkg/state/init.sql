@@ -5,7 +5,7 @@ CREATE OR REPLACE FUNCTION placeholder.raw_migration ()
     RETURNS event_trigger
     LANGUAGE plpgsql
     SECURITY DEFINER
-    SET search_path = placeholder, pg_catalog, pg_temp
+    SET search_path = pg_catalog, pg_temp
     AS $$
 DECLARE
     schemaname text;
@@ -22,7 +22,7 @@ BEGIN
         INTO
             schemaname
         FROM
-            pg_event_trigger_dropped_objects ();
+            pg_catalog.pg_event_trigger_dropped_objects ();
     ELSIF tg_event = 'sql_drop'
             AND tg_tag != 'ALTER TABLE' THEN
             -- Guess the schema from drop commands
@@ -51,7 +51,7 @@ BEGIN
             INTO
                 schemaname
             FROM
-                pg_event_trigger_ddl_commands ();
+                pg_catalog.pg_event_trigger_ddl_commands ();
         ELSE
             SELECT
                 schema_name
@@ -77,7 +77,7 @@ BEGIN
     WHERE SCHEMA = schemaname
         AND created_at = CURRENT_TIMESTAMP
         AND migration_type = 'inferred'
-        AND migration -> 'operations' -> 0 -> 'sql' ->> 'up' = current_query();
+        AND migration -> 'operations' -> 0 -> 'sql' ->> 'up' = pg_catalog.current_query();
     -- Someone did a schema change without pgroll, include it in the history
     -- Get the latest non-inferred migration name with microsecond timestamp for ordering
     WITH latest_non_inferred AS (
@@ -107,15 +107,15 @@ INTO
         pg_catalog.format('00000_initial_%s', pg_catalog.to_char(pg_catalog.clock_timestamp(), 'YYYYMMDDHH24MISSUS'))
     END;
     INSERT INTO placeholder.migrations (schema, name, migration, resulting_schema, done, parent, migration_type, created_at, updated_at)
-        VALUES (schemaname, migration_id, pg_catalog.json_build_object('version_schema', 'sql_' || substring(md5(random()::text), 1, 8), 'operations', (
+        VALUES (schemaname, migration_id, pg_catalog.json_build_object('version_schema', 'sql_' || pg_catalog.substring(pg_catalog.md5(pg_catalog.random()::text), 1, 8), 'operations', (
                 SELECT
                     pg_catalog.json_agg(pg_catalog.json_build_object('sql', pg_catalog.json_build_object('up', pg_catalog.current_query()))))),
             placeholder.read_schema (schemaname),
             TRUE,
             placeholder.latest_migration (schemaname),
             'inferred',
-            statement_timestamp(),
-            statement_timestamp());
+            pg_catalog.statement_timestamp(),
+            pg_catalog.statement_timestamp());
 END;
 $$;
 
@@ -202,7 +202,7 @@ STABLE;
 CREATE OR REPLACE FUNCTION placeholder.latest_migration (schemaname name)
     RETURNS text
     SECURITY DEFINER
-    SET search_path = placeholder, pg_catalog, pg_temp
+    SET search_path = pg_catalog, pg_temp
     AS $$
     SELECT
         p.name

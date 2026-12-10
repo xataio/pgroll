@@ -1455,6 +1455,51 @@ func TestSchemaAfterMigration(t *testing.T) {
 	})
 }
 
+func TestRawMigrationSearchPathIgnoresShadowedBuiltins(t *testing.T) {
+	t.Parallel()
+
+	testutils.WithStateAndConnectionToContainer(t, func(st *state.State, db *sql.DB) {
+		ctx := context.Background()
+
+		// Verify both SECURITY DEFINER functions pin pg_catalog ahead of pg_temp
+		// and do not place the state schema on their search_path.
+		for _, fnName := range []string{"raw_migration", "latest_migration"} {
+			var proconfigCSV string
+			err := db.QueryRowContext(ctx, `
+				SELECT array_to_string(p.proconfig, ',')
+				FROM pg_catalog.pg_proc p
+				JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+				WHERE n.nspname = $1 AND p.proname = $2
+			`, st.Schema(), fnName).Scan(&proconfigCSV)
+			require.NoError(t, err)
+			require.Contains(t, proconfigCSV, "search_path=pg_catalog, pg_temp", "expected hardened search_path on %s", fnName)
+		}
+
+		// Create a shadowing current_query() function in the pgroll schema.
+		_, err := db.ExecContext(ctx, fmt.Sprintf(`
+			SET LOCAL pgroll.no_inferred_migrations TO 'TRUE';
+			CREATE FUNCTION %s.current_query() RETURNS text LANGUAGE sql AS $$ SELECT 'hijacked'::text $$;
+		`, st.Schema()))
+		require.NoError(t, err)
+
+		// Trigger raw_migration via raw DDL outside pgroll.
+		wantDDL := "CREATE TABLE public.shadow_test (id int)"
+		_, err = db.ExecContext(ctx, wantDDL)
+		require.NoError(t, err)
+
+		var recorded string
+		err = db.QueryRowContext(ctx, fmt.Sprintf(`
+			SELECT migration -> 'operations' -> 0 -> 'sql' ->> 'up'
+			FROM %s.migrations
+			WHERE schema = 'public' AND migration_type = 'inferred'
+			ORDER BY created_at DESC
+			LIMIT 1
+		`, st.Schema())).Scan(&recorded)
+		require.NoError(t, err)
+		require.Equal(t, wantDDL, recorded)
+	})
+}
+
 func clearOIDS(s *schema.Schema) {
 	for k := range s.Tables {
 		c := s.Tables[k]
