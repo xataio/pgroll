@@ -264,6 +264,43 @@ func TestSchemaIsDroppedAfterMigrationRollback(t *testing.T) {
 	})
 }
 
+func TestRollbackWithVersionSchemaDisabledPreservesSameNamedSchema(t *testing.T) {
+	t.Parallel()
+
+	opts := []roll.Option{roll.WithVersionSchema(false)}
+	testutils.WithMigratorInSchemaAndConnectionToContainerWithOptions(t, "public", opts, func(mig *roll.Roll, db *sql.DB) {
+		ctx := context.Background()
+		version := "1_create_table"
+		sameNamedSchema := roll.VersionedSchemaName("public", version)
+
+		_, err := db.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA %s", sameNamedSchema))
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s.unrelated (id int)", sameNamedSchema))
+		require.NoError(t, err)
+
+		m := &migrations.Migration{
+			Name:       version,
+			Operations: migrations.Operations{createTableOp("table1")},
+		}
+		err = mig.Start(ctx, m, backfill.NewConfig())
+		require.NoError(t, err)
+
+		err = mig.Rollback(ctx)
+		require.NoError(t, err)
+
+		require.True(t, schemaExists(t, db, sameNamedSchema), "unrelated schema %q should not be dropped when version schemas are disabled", sameNamedSchema)
+
+		var exists bool
+		err = db.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_catalog.pg_tables
+				WHERE schemaname = $1 AND tablename = 'unrelated'
+			)`, sameNamedSchema).Scan(&exists)
+		require.NoError(t, err)
+		require.True(t, exists, "table inside unrelated schema should remain intact")
+	})
+}
+
 func TestRollbackOnMigrationStartFailure(t *testing.T) {
 	t.Parallel()
 
