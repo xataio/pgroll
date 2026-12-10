@@ -10,6 +10,7 @@ import (
 
 	"github.com/lib/pq"
 
+	"github.com/xataio/pgroll/internal/sessionconn"
 	"github.com/xataio/pgroll/pkg/db"
 	"github.com/xataio/pgroll/pkg/migrations"
 	"github.com/xataio/pgroll/pkg/state"
@@ -67,6 +68,7 @@ func New(ctx context.Context, pgURL, schema string, state *state.State, opts ...
 	var pgMajorVersion PGVersion
 	err = conn.QueryRowContext(ctx, "SELECT substring(split_part(version(), ' ', 2) from '^[0-9]+')").Scan(&pgMajorVersion)
 	if err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("unable to retrieve postgres version: %w", err)
 	}
 
@@ -83,6 +85,10 @@ func New(ctx context.Context, pgURL, schema string, state *state.State, opts ...
 }
 
 func setupConn(ctx context.Context, pgURL, schema string, options options) (*sql.DB, error) {
+	if options.connector != nil {
+		return setupConnectorConn(ctx, schema, options)
+	}
+
 	dsn, err := pq.ParseURL(pgURL)
 	if err != nil {
 		dsn = pgURL
@@ -98,17 +104,20 @@ func setupConn(ctx context.Context, pgURL, schema string, options options) (*sql
 	}
 
 	if err := conn.PingContext(ctx); err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 
 	_, err = conn.ExecContext(ctx, "SET pgroll.no_inferred_migrations TO 'TRUE'")
 	if err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("unable to set pgroll.no_inferred_migrations to true: %w", err)
 	}
 
 	if options.lockTimeoutMs > 0 {
 		_, err = conn.ExecContext(ctx, fmt.Sprintf("SET lock_timeout to '%dms'", options.lockTimeoutMs))
 		if err != nil {
+			_ = conn.Close()
 			return nil, fmt.Errorf("unable to set lock_timeout: %w", err)
 		}
 	}
@@ -116,8 +125,54 @@ func setupConn(ctx context.Context, pgURL, schema string, options options) (*sql
 	if options.role != "" {
 		_, err = conn.ExecContext(ctx, fmt.Sprintf("SET ROLE %s", options.role))
 		if err != nil {
+			_ = conn.Close()
 			return nil, fmt.Errorf("unable to set role to '%s': %w", options.role, err)
 		}
+	}
+
+	return conn, nil
+}
+
+func setupConnectorConn(ctx context.Context, schema string, options options) (*sql.DB, error) {
+	quotedSearchPath := make([]string, 0, 1+len(options.searchPath))
+	quotedSearchPath = append(quotedSearchPath, pq.QuoteIdentifier(schema))
+	for _, s := range options.searchPath {
+		quotedSearchPath = append(quotedSearchPath, pq.QuoteIdentifier(s))
+	}
+
+	stmts := []sessionconn.Statement{
+		{
+			Description: "set search_path",
+			SQL:         fmt.Sprintf("SET search_path TO %s", strings.Join(quotedSearchPath, ", ")),
+		},
+		{
+			Description: "set application_name",
+			SQL:         fmt.Sprintf("SET application_name TO %s", pq.QuoteLiteral(applicationName)),
+		},
+		{
+			Description: "set pgroll.no_inferred_migrations to true",
+			SQL:         "SET pgroll.no_inferred_migrations TO 'TRUE'",
+		},
+	}
+
+	if options.lockTimeoutMs > 0 {
+		stmts = append(stmts, sessionconn.Statement{
+			Description: "set lock_timeout",
+			SQL:         fmt.Sprintf("SET lock_timeout TO '%dms'", options.lockTimeoutMs),
+		})
+	}
+
+	if options.role != "" {
+		stmts = append(stmts, sessionconn.Statement{
+			Description: fmt.Sprintf("set role to '%s'", options.role),
+			SQL:         fmt.Sprintf("SET ROLE %s", pq.QuoteIdentifier(options.role)),
+		})
+	}
+
+	conn := sql.OpenDB(sessionconn.New(options.connector, stmts...))
+	if err := conn.PingContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
 	}
 
 	return conn, nil

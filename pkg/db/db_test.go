@@ -5,7 +5,11 @@ package db_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -217,4 +221,131 @@ func ensureLockTimeout(t *testing.T, conn *sql.DB, ms int) {
 	err = conn.QueryRowContext(context.Background(), "SHOW lock_timeout").Scan(&lockTimeout)
 	require.NoError(t, err)
 	require.Equal(t, fmt.Sprintf("%dms", ms), lockTimeout)
+}
+
+type sqlStateError struct {
+	code string
+}
+
+func (e *sqlStateError) Error() string    { return "sqlstate " + e.code }
+func (e *sqlStateError) SQLState() string { return e.code }
+
+type sqlStateConnector struct {
+	attempts *atomic.Int32
+	fn       func(attempt int32) error
+}
+
+func (c *sqlStateConnector) Connect(context.Context) (driver.Conn, error) {
+	return &sqlStateConn{attempts: c.attempts, fn: c.fn}, nil
+}
+
+func (c *sqlStateConnector) Driver() driver.Driver { return nil }
+
+type sqlStateConn struct {
+	attempts *atomic.Int32
+	fn       func(attempt int32) error
+}
+
+func (c *sqlStateConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *sqlStateConn) Close() error                        { return nil }
+func (c *sqlStateConn) Begin() (driver.Tx, error)           { return &sqlStateTx{}, nil }
+
+func (c *sqlStateConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	attempt := c.attempts.Add(1)
+	if err := c.fn(attempt); err != nil {
+		return nil, err
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (c *sqlStateConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	attempt := c.attempts.Add(1)
+	if err := c.fn(attempt); err != nil {
+		return nil, err
+	}
+	return &sqlStateRows{}, nil
+}
+
+type sqlStateTx struct{}
+
+func (t *sqlStateTx) Commit() error   { return nil }
+func (t *sqlStateTx) Rollback() error { return nil }
+
+type sqlStateRows struct{}
+
+func (r *sqlStateRows) Columns() []string         { return []string{"ok"} }
+func (r *sqlStateRows) Close() error              { return nil }
+func (r *sqlStateRows) Next([]driver.Value) error { return io.EOF }
+
+func TestRDBRetriesSQLStater(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("retries non-pq SQLState 55P03 across ExecContext, QueryContext, and WithRetryableTransaction", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			run  func(*db.RDB) error
+		}{
+			{
+				name: "ExecContext",
+				run: func(rdb *db.RDB) error {
+					_, err := rdb.ExecContext(ctx, "SELECT 1")
+					return err
+				},
+			},
+			{
+				name: "QueryContext",
+				run: func(rdb *db.RDB) error {
+					rows, err := rdb.QueryContext(ctx, "SELECT 1")
+					if err != nil {
+						return err
+					}
+					return rows.Close()
+				},
+			},
+			{
+				name: "WithRetryableTransaction",
+				run: func(rdb *db.RDB) error {
+					return rdb.WithRetryableTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+						_, err := tx.ExecContext(ctx, "SELECT 1")
+						return err
+					})
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var attempts atomic.Int32
+				sqlDB := sql.OpenDB(&sqlStateConnector{
+					attempts: &attempts,
+					fn: func(attempt int32) error {
+						if attempt == 1 {
+							return fmt.Errorf("wrapped: %w", &sqlStateError{code: "55P03"})
+						}
+						return nil
+					},
+				})
+				defer sqlDB.Close()
+
+				rdb := &db.RDB{DB: sqlDB}
+				require.NoError(t, tc.run(rdb))
+				require.Equal(t, int32(2), attempts.Load())
+			})
+		}
+	})
+
+	t.Run("does not retry other SQLState codes", func(t *testing.T) {
+		var attempts atomic.Int32
+		sqlDB := sql.OpenDB(&sqlStateConnector{
+			attempts: &attempts,
+			fn: func(int32) error {
+				return &sqlStateError{code: "23505"}
+			},
+		})
+		defer sqlDB.Close()
+
+		rdb := &db.RDB{DB: sqlDB}
+		_, err := rdb.ExecContext(ctx, "SELECT 1")
+		require.ErrorContains(t, err, "sqlstate 23505")
+		require.Equal(t, int32(1), attempts.Load())
+	})
 }

@@ -2,6 +2,8 @@
 
 package roll
 
+import "database/sql/driver"
+
 type options struct {
 	// lock timeout in milliseconds for pgroll DDL operations
 	lockTimeoutMs int
@@ -21,6 +23,9 @@ type options struct {
 	migrationHooks MigrationHooks
 
 	verbose bool
+
+	// optional custom database connector in place of dialing pgURL via lib/pq
+	connector driver.Connector
 }
 
 // MigrationHooks defines hooks that can be set to be called at various points
@@ -92,5 +97,17 @@ func WithLogging(enabled bool) Option {
 		if enabled {
 			o.verbose = enabled
 		}
+	}
+}
+
+// WithConnector configures Roll to open database connections through
+// connector instead of dialing pgURL with lib/pq. pgURL is ignored when
+// connector is non-nil. pgroll initializes search_path, application_name,
+// pgroll.no_inferred_migrations, and any configured lock_timeout or role on
+// every connection; callers retain ownership of connector (including io.Closer
+// if implemented).
+func WithConnector(connector driver.Connector) Option {
+	return func(o *options) {
+		o.connector = connector
 	}
 }
