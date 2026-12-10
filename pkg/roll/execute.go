@@ -265,13 +265,15 @@ func (m *Roll) Rollback(ctx context.Context) error {
 	m.logger.LogMigrationRollback(migration)
 
 	// delete the schema and views for the new version
-	versionSchema := VersionedSchemaName(m.schema, migration.VersionSchemaName())
-	_, err = m.pgConn.ExecContext(ctx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", pq.QuoteIdentifier(versionSchema)))
-	if err != nil {
-		return err
-	}
+	if !m.disableVersionSchemas {
+		versionSchema := VersionedSchemaName(m.schema, migration.VersionSchemaName())
+		_, err = m.pgConn.ExecContext(ctx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", pq.QuoteIdentifier(versionSchema)))
+		if err != nil {
+			return err
+		}
 
-	m.logger.LogSchemaDeletion(migration.Name, versionSchema)
+		m.logger.LogSchemaDeletion(migration.Name, versionSchema)
+	}
 
 	// get the name of the previous migration
 	previousMigration, err := m.state.PreviousMigration(ctx, m.schema)
