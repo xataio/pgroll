@@ -609,6 +609,93 @@ func TestAlterColumnMultipleSubOperations(t *testing.T) {
 				}, rows)
 			},
 		},
+		{
+			name: "can alter a column multiple times: column name in a string literal",
+			migrations: []migrations.Migration{
+				{
+					Name: "01_create_table",
+					Operations: migrations.Operations{
+						&migrations.OpCreateTable{
+							Name: "accounts",
+							Columns: []migrations.Column{
+								{
+									Name: "id",
+									Type: "serial",
+									Pk:   true,
+								},
+								{
+									Name:     "plan",
+									Type:     "text",
+									Nullable: true,
+								},
+							},
+						},
+					},
+				},
+				{
+					Name: "02_alter_column",
+					Operations: migrations.Operations{
+						&migrations.OpAlterColumn{
+							Table:    "accounts",
+							Column:   "plan",
+							Up:       "COALESCE(plan, 'old')",
+							Down:     "plan",
+							Nullable: ptr(false),
+						},
+						&migrations.OpAlterColumn{
+							Table:  "accounts",
+							Column: "plan",
+							Up:     "CASE WHEN plan = 'old' THEN 'legacy plan' ELSE plan END",
+							Down:   "CASE WHEN plan = 'legacy plan' THEN 'old plan' ELSE plan END",
+							Check: &migrations.CheckConstraint{
+								Name:       "plan_not_old",
+								Constraint: "plan <> 'old'",
+							},
+						},
+					},
+				},
+			},
+			afterStart: func(t *testing.T, db *sql.DB, schema string) {
+				// Insert rows into the old version of the `accounts` table
+				MustInsert(t, db, schema, "01_create_table", "accounts", map[string]string{
+					"plan": "old",
+				})
+				MustInsert(t, db, schema, "01_create_table", "accounts", map[string]string{
+					"plan": "pro",
+				})
+				// Insert a row into the new version of the `accounts` table
+				MustInsert(t, db, schema, "02_alter_column", "accounts", map[string]string{
+					"plan": "legacy plan",
+				})
+
+				// The string literals in the `up` SQL are unchanged
+				rows := MustSelect(t, db, schema, "02_alter_column", "accounts")
+				assert.Equal(t, []map[string]any{
+					{"id": 1, "plan": "legacy plan"},
+					{"id": 2, "plan": "pro"},
+					{"id": 3, "plan": "legacy plan"},
+				}, rows)
+
+				// The string literals in the `down` SQL are unchanged
+				rows = MustSelect(t, db, schema, "01_create_table", "accounts")
+				assert.Equal(t, []map[string]any{
+					{"id": 1, "plan": "old"},
+					{"id": 2, "plan": "pro"},
+					{"id": 3, "plan": "old plan"},
+				}, rows)
+			},
+			afterRollback: func(t *testing.T, db *sql.DB, schema string) {
+			},
+			afterComplete: func(t *testing.T, db *sql.DB, schema string) {
+				// Row 3 was backfilled from the old version of the table when the migration was restarted
+				rows := MustSelect(t, db, schema, "02_alter_column", "accounts")
+				assert.Equal(t, []map[string]any{
+					{"id": 1, "plan": "legacy plan"},
+					{"id": 2, "plan": "pro"},
+					{"id": 3, "plan": "old plan"},
+				}, rows)
+			},
+		},
 	})
 }
 
