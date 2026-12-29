@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/lib/pq"
+
 	"github.com/xataio/pgroll/pkg/backfill"
 	"github.com/xataio/pgroll/pkg/db"
 	"github.com/xataio/pgroll/pkg/schema"
@@ -40,7 +42,7 @@ func (o *OpSetNotNull) Start(ctx context.Context, l Logger, conn db.DB, s *schem
 			conn,
 			table.Name,
 			NotNullConstraintName(o.Column),
-			fmt.Sprintf("%s IS NOT NULL", o.Column),
+			fmt.Sprintf("%s IS NOT NULL", pq.QuoteIdentifier(o.Column)),
 			[]string{o.Column},
 			skipInherit,
 			skipValidate,
