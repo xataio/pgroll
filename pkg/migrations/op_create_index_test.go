@@ -3,13 +3,106 @@
 package migrations_test
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/lib/pq"
+	"github.com/stretchr/testify/require"
+	"github.com/xataio/pgroll/internal/testutils"
+	"github.com/xataio/pgroll/pkg/db"
 	"github.com/xataio/pgroll/pkg/migrations"
 )
+
+func TestCreateIndexLockTimeoutAfterCatalogEntry(t *testing.T) {
+	t.Parallel()
+
+	testutils.WithConnectionToContainer(t, func(conn *sql.DB, connStr string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		_, err := conn.ExecContext(ctx, `CREATE TABLE users (id integer)`)
+		require.NoError(t, err)
+
+		writer, err := conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer writer.Rollback()
+		// A writer lets CREATE INDEX CONCURRENTLY register the invalid index,
+		// but blocks the wait before the first scan.
+		_, err = writer.ExecContext(ctx, `INSERT INTO users VALUES (1)`)
+		require.NoError(t, err)
+
+		builder, err := sql.Open("postgres", connStr)
+		require.NoError(t, err)
+		defer builder.Close()
+		builder.SetMaxOpenConns(1)
+		_, err = builder.ExecContext(ctx, `SET lock_timeout = '200ms'`)
+		require.NoError(t, err)
+
+		action := migrations.NewCreateIndexConcurrentlyAction(
+			&db.RDB{DB: builder}, "users", "users_id_idx", "btree", false,
+			[]migrations.IndexField{{Column: "id"}}, "", "",
+		)
+		err = action.Execute(ctx)
+		var pgErr *pq.Error
+		require.ErrorAs(t, err, &pgErr)
+		t.Logf("CREATE INDEX CONCURRENTLY: %s (%s)", pgErr.Message, pgErr.Code)
+
+		var valid bool
+		scan := conn.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = 'users_id_idx'::regclass`)
+		require.NoError(t, scan.Scan(&valid))
+		t.Logf("catalog entry indisvalid = %t", valid)
+		require.False(t, valid)
+		require.Equal(t, pq.ErrorCode("55P03"), pgErr.Code)
+
+		require.NoError(t, writer.Rollback())
+		require.NoError(t, migrations.NewDropIndexAction(&db.RDB{DB: builder}, "users_id_idx").Execute(ctx))
+		require.NoError(t, action.Execute(ctx))
+		scan = conn.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = 'users_id_idx'::regclass`)
+		require.NoError(t, scan.Scan(&valid))
+		require.True(t, valid)
+	})
+}
+
+func TestCreateIndexRetriesLockTimeoutBeforeCatalogEntry(t *testing.T) {
+	t.Parallel()
+
+	testutils.WithConnectionToContainer(t, func(conn *sql.DB, connStr string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := conn.ExecContext(ctx, `CREATE SCHEMA migration;
+			CREATE TABLE migration.users (id integer);
+			CREATE TABLE public.other_users (id integer);
+			CREATE INDEX users_id_idx ON public.other_users (id)`)
+		require.NoError(t, err)
+		locker, err := conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer locker.Rollback()
+		// An exclusive table lock blocks the build before it registers an index.
+		_, err = locker.ExecContext(ctx, `LOCK TABLE migration.users IN ACCESS EXCLUSIVE MODE`)
+		require.NoError(t, err)
+
+		builder, err := sql.Open("postgres", connStr)
+		require.NoError(t, err)
+		defer builder.Close()
+		builder.SetMaxOpenConns(1)
+		_, err = builder.ExecContext(ctx, `SET search_path TO public, migration; SET lock_timeout = '200ms'`)
+		require.NoError(t, err)
+
+		action := migrations.NewCreateIndexConcurrentlyAction(
+			&db.RDB{DB: builder}, "users", "users_id_idx", "btree", false,
+			[]migrations.IndexField{{Column: "id"}}, "", "",
+		)
+		releaseLock := time.AfterFunc(time.Second, func() { _ = locker.Rollback() })
+		defer releaseLock.Stop()
+		require.NoError(t, action.Execute(ctx))
+		IndexMustExist(t, conn, "migration", "users", "users_id_idx")
+		IndexMustExist(t, conn, "public", "other_users", "users_id_idx")
+	})
+}
 
 func TestCreateIndex(t *testing.T) {
 	t.Parallel()

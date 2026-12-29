@@ -328,8 +328,32 @@ func (a *createIndexConcurrentlyAction) Execute(ctx context.Context) error {
 	if a.predicate != "" {
 		stmt += fmt.Sprintf(" WHERE %s", a.predicate)
 	}
+	// A concurrent build can commit an invalid index before timing out. Retry
+	// only if the name is still free, so migration rollback sees the real error.
+	ctx = db.WithLockTimeoutRetryCheck(ctx, a.canRetry)
 	_, err := a.conn.ExecContext(ctx, stmt)
 	return err
+}
+
+func (a *createIndexConcurrentlyAction) canRetry(ctx context.Context) (bool, error) {
+	// PostgreSQL places the index in the table's schema, which may not be the
+	// first schema on the search path.
+	rows, err := a.conn.QueryContext(ctx, `SELECT NOT EXISTS (
+		SELECT 1
+		FROM pg_catalog.pg_class AS target
+		JOIN pg_catalog.pg_class AS existing ON existing.relnamespace = target.relnamespace
+		WHERE target.oid = pg_catalog.to_regclass($1) AND existing.relname = $2
+	)`, pq.QuoteIdentifier(a.table), a.name)
+	if err != nil {
+		return false, fmt.Errorf("checking whether to retry concurrent index %q: %w", a.name, err)
+	}
+	defer rows.Close()
+
+	var retry bool
+	if err := db.ScanFirstValue(rows, &retry); err != nil {
+		return false, fmt.Errorf("scanning retry status for concurrent index %q: %w", a.name, err)
+	}
+	return retry, nil
 }
 
 // commentColumnAction is a DBAction that adds a comment to a column in a table.
