@@ -237,3 +237,112 @@ func TestBuildTrigger(t *testing.T) {
 		})
 	}
 }
+
+func TestRewriteTriggerSQL(t *testing.T) {
+	testCases := []struct {
+		name     string
+		column   string
+		sql      string
+		expected string
+	}{
+		{
+			name:     "column references",
+			column:   "plan",
+			sql:      `(plan || '-' || plan)`,
+			expected: `(NEW."_pgroll_new_plan" || '-' || NEW."_pgroll_new_plan")`,
+		},
+		{
+			name:     "string literal",
+			column:   "plan",
+			sql:      `COALESCE(plan, 'legacy plan')`,
+			expected: `COALESCE(NEW."_pgroll_new_plan", 'legacy plan')`,
+		},
+		{
+			name:     "string literal with an escaped quote",
+			column:   "plan",
+			sql:      `'it''s a plan' || plan`,
+			expected: `'it''s a plan' || NEW."_pgroll_new_plan"`,
+		},
+		{
+			name:     "escape string literal",
+			column:   "plan",
+			sql:      `E'it\'s a plan' || plan`,
+			expected: `E'it\'s a plan' || NEW."_pgroll_new_plan"`,
+		},
+		{
+			name:     "dollar quoted string literal",
+			column:   "plan",
+			sql:      `$q$it's a plan$q$ || plan`,
+			expected: `$q$it's a plan$q$ || NEW."_pgroll_new_plan"`,
+		},
+		{
+			name:     "comments",
+			column:   "plan",
+			sql:      "/* old plan */ plan -- new plan\n",
+			expected: "/* old plan */ NEW.\"_pgroll_new_plan\" -- new plan\n",
+		},
+		{
+			name:     "quoted column name",
+			column:   "plan",
+			sql:      `"plan" || 'plan'`,
+			expected: `NEW."_pgroll_new_plan" || 'plan'`,
+		},
+		{
+			name:     "quoted column name with a Unicode prefix",
+			column:   "plan",
+			sql:      `U&"plan" || U&'plan'`,
+			expected: `NEW."_pgroll_new_plan" || U&'plan'`,
+		},
+		{
+			name:     "mixed case column name",
+			column:   "userPlan",
+			sql:      `"userPlan" || 'userPlan'`,
+			expected: `NEW."_pgroll_new_userPlan" || 'userPlan'`,
+		},
+		{
+			name:     "column name that contains a quote",
+			column:   `my"plan`,
+			sql:      `"my""plan" || 'plan'`,
+			expected: `NEW."_pgroll_new_my""plan" || 'plan'`,
+		},
+		{
+			name:     "longer names that contain the column name",
+			column:   "plan",
+			sql:      `plan || old_plan || "plan b" || plans`,
+			expected: `NEW."_pgroll_new_plan" || old_plan || "plan b" || plans`,
+		},
+		{
+			name:     "function with the name of the column",
+			column:   "lower",
+			sql:      `lower(lower)`,
+			expected: `lower(NEW."_pgroll_new_lower")`,
+		},
+		{
+			name:     "type with the name of the column",
+			column:   "text",
+			sql:      `CAST(text AS text) || text::text`,
+			expected: `CAST(NEW."_pgroll_new_text" AS text) || NEW."_pgroll_new_text"::text`,
+		},
+		{
+			name:     "multi-byte characters before the column name",
+			column:   "plan",
+			sql:      `'größer plan ✓' || plan`,
+			expected: `'größer plan ✓' || NEW."_pgroll_new_plan"`,
+		},
+		{
+			name:     "invalid SQL",
+			column:   "plan",
+			sql:      `plan || 'legacy`,
+			expected: `plan || 'legacy`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			sql := rewriteTriggerSQL(tc.sql, tc.column, "_pgroll_new_"+tc.column)
+			assert.Equal(t, tc.expected, sql)
+		})
+	}
+}

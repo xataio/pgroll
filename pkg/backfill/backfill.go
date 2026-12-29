@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lib/pq"
+	pgq "github.com/xataio/pg_query_go/v6"
 	"github.com/xataio/pgroll/pkg/backfill/templates"
 	"github.com/xataio/pgroll/pkg/db"
 	"github.com/xataio/pgroll/pkg/schema"
@@ -102,8 +103,40 @@ func (j *Job) AddTask(t *Task) {
 // in the up or down attribute of the operations config.
 // The column name are turned from user defined names the physical column name with NEW prefix.
 // This is only needed, If there is already an backfilling step in the trigger SQL.
+// The expression is rewritten token by token, so that string literals, comments and longer
+// names that contain the column name are left as they are.
 func rewriteTriggerSQL(sql string, from, to string) string {
-	return strings.ReplaceAll(sql, from, fmt.Sprintf("NEW.%s", pq.QuoteIdentifier(to)))
+	scan, err := pgq.Scan(sql)
+	if err != nil {
+		// Leave invalid SQL alone, Postgres reports the error when the trigger function is created.
+		return sql
+	}
+
+	var sb strings.Builder
+	end := 0
+	for i, token := range scan.Tokens {
+		name := sql[token.Start:token.End]
+		if token.Token == pgq.Token_UIDENT {
+			name = name[len("U&"):]
+		}
+		if name != from && name != pq.QuoteIdentifier(from) {
+			continue
+		}
+		// The name of a function is not a column reference.
+		if i+1 < len(scan.Tokens) && scan.Tokens[i+1].Token == pgq.Token_ASCII_40 {
+			continue
+		}
+		// Neither is the name of a type in a cast.
+		if i > 0 && (scan.Tokens[i-1].Token == pgq.Token_TYPECAST || scan.Tokens[i-1].Token == pgq.Token_AS) {
+			continue
+		}
+		sb.WriteString(sql[end:token.Start])
+		sb.WriteString("NEW." + pq.QuoteIdentifier(to))
+		end = int(token.End)
+	}
+	sb.WriteString(sql[end:])
+
+	return sb.String()
 }
 
 // findColumnName returns the original, user defined column name from the map of columns
