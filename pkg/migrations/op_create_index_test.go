@@ -580,3 +580,69 @@ func TestCreateIndexInMultiOperationMigrations(t *testing.T) {
 		},
 	})
 }
+
+func TestCreatePartialIndexAfterAlteringColumn(t *testing.T) {
+	t.Parallel()
+
+	const index = "idx_items_tags"
+	ExecuteTests(t, TestCases{
+		{
+			name: "partial index survives changing a column type",
+			migrations: []migrations.Migration{
+				{
+					Name: "01_create_items",
+					Operations: migrations.Operations{
+						&migrations.OpCreateTable{
+							Name: "items",
+							Columns: []migrations.Column{
+								{Name: "id", Type: "int", Pk: true},
+								{Name: "tags", Type: "varchar", Nullable: true},
+							},
+						},
+					},
+				},
+				{
+					Name: "02_change_tags",
+					Operations: migrations.Operations{
+						&migrations.OpAlterColumn{
+							Table:  "items",
+							Column: "tags",
+							Type:   ptr("varchar[]"),
+							Up:     "CASE WHEN tags IS NOT NULL THEN ARRAY[tags] END",
+							Down:   "tags[1]",
+						},
+						&migrations.OpCreateIndex{
+							Table:     "items",
+							Name:      index,
+							Columns:   []migrations.IndexField{{Column: "tags"}},
+							Method:    migrations.OpCreateIndexMethodGin,
+							Predicate: `"tags" IS NOT NULL`,
+						},
+					},
+				},
+			},
+			afterStart: func(t *testing.T, db *sql.DB, schema string) {
+				IndexMustExist(t, db, schema, "items", index)
+			},
+			afterRollback: func(t *testing.T, db *sql.DB, schema string) {
+				IndexMustNotExist(t, db, schema, "items", index)
+			},
+			afterComplete: func(t *testing.T, db *sql.DB, schema string) {
+				IndexMustExist(t, db, schema, "items", index)
+				var predicate string
+				err := db.QueryRow(`
+					SELECT pg_get_expr(i.indpred, i.indrelid)
+						FROM pg_index i
+						JOIN pg_class c ON c.oid = i.indexrelid
+						JOIN pg_namespace n ON n.oid = c.relnamespace
+						WHERE n.nspname = $1 AND c.relname = $2`, schema, index).Scan(&predicate)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if predicate != "(tags IS NOT NULL)" {
+					t.Fatalf("unexpected index predicate: %q", predicate)
+				}
+			},
+		},
+	})
+}
